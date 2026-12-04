@@ -26,7 +26,7 @@ from telegram.error import TelegramError
 import agent_link as AL
 
 load_dotenv()
-BOT_VERSION = "v2.636"
+BOT_VERSION = "v2.637"
 
 # ============================================================
 # LOGGING
@@ -625,7 +625,56 @@ _POS_BATCH_MIN_INTERVAL = 1.0  # min seconds between batch Jupiter calls (keeps 
 _last_pos_batch_ts    = 0.0
 _last_pos_batch       = {}     # {mint: (ts, price)} from the most recent batch call
 _rugcheck_cache: dict = {}
+
+# ── v2.637: entry-filter funnel, uploaded with each agent snapshot ──────────
+# Counts are per evaluation (a token is re-evaluated every 3 min), plus unique mints.
+# "rejects": every filter a token failed. "sole_rejects": tokens blocked by ONLY that
+# filter (the ones that would have been bought if that one filter were looser).
+def _filter_stats_new():
+    return {"since": time.time(), "evaluations": 0, "unique_mints": set(), "passed": 0,
+            "rejects": {}, "sole_rejects": {}, "skipped_after_pass": {}, "rugcheck_fallback": {}}
+
+_filter_stats = _filter_stats_new()
+
+def _filter_stats_bump(group: str, key: str, n: int = 1):
+    try:
+        g = _filter_stats[group]; g[key] = g.get(key, 0) + n
+    except Exception:
+        pass
+
+def _filter_stats_record_eval(mint: str, failed: list):
+    fs = _filter_stats
+    fs["evaluations"] += 1
+    if mint: fs["unique_mints"].add(mint)
+    if not failed:
+        fs["passed"] += 1; return
+    for k in failed: _filter_stats_bump("rejects", k)
+    if len(failed) == 1: _filter_stats_bump("sole_rejects", failed[0])
+
+def _filter_stats_take() -> dict:
+    """Swap in a fresh counter and return the old one (call _filter_stats_restore on upload failure)."""
+    global _filter_stats
+    old, _filter_stats = _filter_stats, _filter_stats_new()
+    return old
+
+def _filter_stats_restore(old: dict):
+    """Merge counts back after a failed upload so nothing is lost."""
+    cur = _filter_stats
+    cur["since"] = min(cur["since"], old["since"])
+    cur["evaluations"] += old["evaluations"]; cur["passed"] += old["passed"]
+    cur["unique_mints"] |= old["unique_mints"]
+    for g in ("rejects", "sole_rejects", "skipped_after_pass", "rugcheck_fallback"):
+        for k, v in old[g].items(): cur[g][k] = cur[g].get(k, 0) + v
+
+def _filter_stats_export(fs: dict, now: float) -> dict:
+    srt = lambda d: dict(sorted(d.items(), key=lambda kv: -kv[1]))
+    return {"window_min": round((now - fs["since"]) / 60, 1), "evaluations": fs["evaluations"],
+            "unique_mints": len(fs["unique_mints"]), "passed": fs["passed"],
+            "rejects": srt(fs["rejects"]), "sole_rejects": srt(fs["sole_rejects"]),
+            "skipped_after_pass": srt(fs["skipped_after_pass"]),
+            "rugcheck_fallback": srt(fs["rugcheck_fallback"])}
 _RUGCHECK_CACHE_TTL   = 1800   # 30 min — was 5 min, extended to survive rate limit bursts
+_RUGCHECK_FALLBACK_TTL = 60    # v2.637: a fallback (no real check) is only cached 60s, then retried
 _rugcheck_rate_limited_until = 0.0   # circuit breaker: back off entire RugCheck API when 429d
 _rugcheck_queue_lock = None    # asyncio.Lock — prevents concurrent stampede on startup
 
@@ -852,6 +901,13 @@ async def get_token_data(mint):
     except Exception as e:
         log_error("get_token_data", e); return None
 
+def _rugcheck_fallback(why: str) -> dict:
+    """No real RugCheck result. Score 0 lets the token through (unchanged behaviour),
+    but "source" marks it so trades bought without a real check can be told apart.
+    Note: RugCheck gives clean tokens a raw score of 1, so rc=1 is a real, good score."""
+    _filter_stats_bump("rugcheck_fallback", why)
+    return {"score": 0, "risks": [], "rugged": False, "score_norm": None, "source": f"fallback:{why}"}
+
 async def check_token_safety(mint):
     global _rugcheck_rate_limited_until, _rugcheck_queue_lock
     # Lazy-init the lock (must be created inside async context)
@@ -863,13 +919,14 @@ async def check_token_safety(mint):
     # Cache hit — return immediately without any API call
     if mint in _rugcheck_cache:
         ts, result = _rugcheck_cache[mint]
-        if now - ts < _RUGCHECK_CACHE_TTL: return result
+        ttl = _RUGCHECK_CACHE_TTL if result.get("source") == "api" else _RUGCHECK_FALLBACK_TTL
+        if now - ts < ttl: return result
 
     # Circuit breaker — RugCheck is rate limited, skip and use safe default
     if now < _rugcheck_rate_limited_until:
         remaining = int(_rugcheck_rate_limited_until - now)
         log.debug(f"RugCheck circuit open ({remaining}s remaining) — using safe default for {mint[:8]}")
-        safe = {"score": 0, "risks": [], "rugged": False}
+        safe = _rugcheck_fallback("circuit_open")
         _rugcheck_cache[mint] = (now, safe)
         return safe
 
@@ -879,7 +936,8 @@ async def check_token_safety(mint):
         now = time.time()
         if mint in _rugcheck_cache:
             ts, result = _rugcheck_cache[mint]
-            if now - ts < _RUGCHECK_CACHE_TTL: return result
+            ttl = _RUGCHECK_CACHE_TTL if result.get("source") == "api" else _RUGCHECK_FALLBACK_TTL
+            if now - ts < ttl: return result
 
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as s:
@@ -888,22 +946,24 @@ async def check_token_safety(mint):
                         # Open circuit for 60 seconds on rate limit
                         _rugcheck_rate_limited_until = time.time() + 60
                         log.warning(f"RugCheck rate limited — circuit open 60s, safe default for {mint[:8]}")
-                        safe = {"score": 0, "risks": [], "rugged": False}
+                        safe = _rugcheck_fallback("rate_limited")
                         _rugcheck_cache[mint] = (now, safe)
                         return safe
                     if r.status == 200:
                         d = await r.json()
-                        result = {"score": d.get("score",0), "risks": d.get("risks",[]), "rugged": d.get("rugged",False)}
+                        result = {"score": d.get("score",0), "risks": d.get("risks",[]), "rugged": d.get("rugged",False),
+                                  "score_norm": d.get("score_normalised"), "source": "api"}
                         _rugcheck_cache[mint] = (now, result)
                         # Small delay after successful call to avoid burst requests
                         await asyncio.sleep(0.2)
                         return result
+                    why = f"http_{r.status}"
         except asyncio.TimeoutError:
-            log.warning(f"RugCheck timeout {mint[:8]}")
+            log.warning(f"RugCheck timeout {mint[:8]}"); why = "timeout"
         except Exception as e:
-            log.warning(f"RugCheck error {mint[:8]}: {e}")
+            log.warning(f"RugCheck error {mint[:8]}: {e}"); why = "error"
 
-        safe = {"score": 0, "risks": [], "rugged": False}
+        safe = _rugcheck_fallback(why)
         _rugcheck_cache[mint] = (now, safe)
         return safe
 
@@ -1666,6 +1726,14 @@ async def evaluate_new_token(pair):
     entry_bs_ratio     = b5m_txns / (s5m_txns + 1)
     entry_bs_fails     = (min_entry_bs_ratio > 0 and s5m_txns > 0 and entry_bs_ratio < min_entry_bs_ratio)
 
+    failed = [k for k, bad in (
+        ("liquidity", liq < min_liq), ("ml_score", ml_score < min_score), ("rugged", rugged),
+        ("rugcheck", rc_too_risky), ("too_young", age_sec < min_age_sec), ("too_old", age_too_old),
+        ("vol5m_low", vol5m_pct < min_vol5m_pct), ("p5_low", price5m_fails),
+        ("p5_chasing", price5m_chasing), ("p1h_dump", price1h_fails), ("p1h_pumped", already_pumped),
+        ("exhaustion", exhaustion_fails), ("momentum", momentum_overheated), ("entry_bs", entry_bs_fails),
+    ) if bad]
+    _filter_stats_record_eval(mint, failed)
     passes = (liq >= min_liq and ml_score >= min_score and not rugged
               and not rc_too_risky and age_sec >= min_age_sec and vol5m_pct >= min_vol5m_pct
               and not price5m_fails and not age_too_old and not price1h_fails
@@ -1703,7 +1771,7 @@ async def evaluate_new_token(pair):
             "market_cap": float(pair.get("marketCap",0) or 0),
             "price_change": float(pair.get("priceChange",{}).get("h1",0) or 0),
             "ml_score": ml_score, "safety": safety, "rc_score": rc_score,
-            "features": features, "passes_rules": passes}
+            "features": features, "passes_rules": passes, "failed_filters": failed}
 
 RAYDIUM_PROGRAM = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 
@@ -1741,12 +1809,15 @@ async def auto_sniper_loop(app):
                 if mint in state["positions"] or mint in state["demo_positions"]: continue
                 s = state["settings"]
                 if s["demo_mode"] and len(state["demo_positions"]) >= s.get("max_demo_positions",5):
+                    _filter_stats_bump("skipped_after_pass", "demo_position_limit")
                     log.info(f"Demo position limit reached, skipping {info['symbol']}"); continue
                 if s["auto_snipe"] and not s["demo_mode"] and len(state["positions"]) >= s.get("max_real_positions",3):
+                    _filter_stats_bump("skipped_after_pass", "real_position_limit")
                     log.info(f"Real position limit reached, skipping {info['symbol']}"); continue
                 if s["auto_snipe"] and not s["demo_mode"]:
                     _reset_daily_pnl_if_needed()
                     if _check_daily_loss_limit():
+                        _filter_stats_bump("skipped_after_pass", "daily_loss_pause")
                         paused_until = datetime.fromtimestamp(state["sniper_paused_until"], tz=timezone.utc)
                         log.info(f"Sniper paused until {paused_until:%H:%M UTC} (daily loss limit)")
                         continue
@@ -1780,12 +1851,17 @@ async def auto_sniper_loop(app):
                     "age_min": round(age_min, 1), "mcap": round(info["market_cap"]),
                     "p5": info.get("price_5m", 0), "p1h": info["price_change"],
                     "ml": round(info["ml_score"], 3), "rc": info["rc_score"], "risks": risks,
+                    # v2.637: rc=1 is RugCheck's real "clean" score; rc_src says whether the
+                    # check actually ran ("api") or the bot used a fallback (timeout, 429, ...)
+                    "rc_src": info["safety"].get("source", "unknown"),
+                    "rc_norm": info["safety"].get("score_norm"),
                     "b5": pair.get("txns", {}).get("m5", {}).get("buys"),
                     "s5": pair.get("txns", {}).get("m5", {}).get("sells"),
                 }
                 if s["demo_mode"]:
                     price = await get_token_price(mint, pair_data=pair)
-                    if price <= 0: continue
+                    if price <= 0:
+                        _filter_stats_bump("skipped_after_pass", "no_price"); continue
                     amt  = s["demo_trade_amount"]; fees = calc_fees(amt)
                     pos  = {"symbol": info["symbol"], "entry_price": price, "current_price": price,
                             "peak_price": price, "amount_usd": amt-fees["total"], "fees_paid": fees["total"],
@@ -2255,6 +2331,8 @@ async def export_snapshot():
         "sniper_paused_until": state.get("sniper_paused_until", 0),
         "daily_pnl": state.get("daily_pnl", 0.0),
     }
+    fstats = _filter_stats_take()
+    counters["filter_stats"] = _filter_stats_export(fstats, now)
     snap = AL.build_snapshot(
         trades=trades, settings=state["settings"], open_positions=_open_positions_summary(),
         counters=counters, demo_total_pnl=state["demo_total_pnl"],
@@ -2262,8 +2340,12 @@ async def export_snapshot():
         settings_changes=state["settings_changes"][-20:], now=now)
     sess = await _get_session()
     path = AL.snapshot_path(now, trades[0]["id"] if trades else None, trades[-1]["id"] if trades else None)
-    await GITHUB_DATA.put_file(sess, path, json.dumps(snap, default=str),
-                               f"snapshot: {len(trades)} trades ({BOT_VERSION})", create_only=True)
+    try:
+        await GITHUB_DATA.put_file(sess, path, json.dumps(snap, default=str),
+                                   f"snapshot: {len(trades)} trades ({BOT_VERSION})", create_only=True)
+    except Exception:
+        _filter_stats_restore(fstats)   # keep the counts for the next upload
+        raise
     if trades:
         await db_set_state("export_last_trade_id", trades[-1]["id"])
     log.info(f"Agent snapshot uploaded: {len(trades)} trades")
