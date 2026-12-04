@@ -26,7 +26,7 @@ from telegram.error import TelegramError
 import agent_link as AL
 
 load_dotenv()
-BOT_VERSION = "v2.638"
+BOT_VERSION = "v2.639"
 
 # ============================================================
 # LOGGING
@@ -195,6 +195,7 @@ state = {
         "min_score": 0.5,
         "min_rugcheck": 500,
         "require_rugcheck": True,   # v2.637: skip tokens when RugCheck could not run
+        "rugcheck_auto_bypass": True,   # v2.639: ...except while RugCheck is limited (auto off/on)
         "min_token_age_sec": 120,
         "max_token_age_sec": 7200,   # 120 min default — reject tokens older than this (0 = disabled)
         "min_vol5m_pct": 10.0,
@@ -284,6 +285,9 @@ state = {
     "monitor_heartbeat": 0.0,
     "spike_reject_times": [],
     "rugcheck_events": [],   # v2.638: (ts, ok) per real RugCheck lookup, last hour
+    "rugcheck_bypass": False,         # v2.639: True while RugCheck is limited → requirement off
+    "rugcheck_bypass_since": 0.0,
+    "rugcheck_bypass_log": [],        # last 20 on/off switches, uploaded for the review agent
     "sell_fail_total": 0,
     "restart_times": [],
     "watchdog_last_alert": {},   # rule -> ts (dedupe)
@@ -677,7 +681,9 @@ def _filter_stats_export(fs: dict, now: float) -> dict:
             "skipped_after_pass": srt(fs["skipped_after_pass"]),
             "rugcheck_fallback": srt(fs["rugcheck_fallback"]),
             "rugcheck_lookups": srt(fs["rugcheck_lookups"]),
-            "rugcheck_rate_limited_now": time.time() < _rugcheck_rate_limited_until}
+            "rugcheck_rate_limited_now": time.time() < _rugcheck_rate_limited_until,
+            "rugcheck_bypass_now": bool(state.get("rugcheck_bypass")),
+            "rugcheck_bypass_log": state.get("rugcheck_bypass_log", [])[-20:]}
 _RUGCHECK_CACHE_TTL   = 1800   # 30 min — was 5 min, extended to survive rate limit bursts
 _RUGCHECK_FALLBACK_TTL = 60    # v2.637: a fallback (no real check) is only cached 60s, then retried
 _rugcheck_rate_limited_until = 0.0   # circuit breaker: back off entire RugCheck API when 429d
@@ -1679,7 +1685,8 @@ async def evaluate_new_token(pair):
     rc_too_risky  = rc_score > s.get("min_rugcheck", RUGCHECK_SCORE_MIN)
     # v2.637: never buy on a fallback "safe" result — skip when RugCheck didn't actually run
     # (timeout / 429 / error). The token is re-evaluated in 3 min; the fallback is cached only 60s.
-    rc_unavailable = s.get("require_rugcheck", True) and safety.get("source") != "api"
+    rc_unavailable = (s.get("require_rugcheck", True) and not state.get("rugcheck_bypass")
+                      and safety.get("source") != "api")
     pair_created  = pair.get("pairCreatedAt")
     age_sec       = (time.time()*1000 - pair_created)/1000 if pair_created else 9999
     vol5m_pct              = (vol5m / liq * 100) if liq > 0 else 0
@@ -1871,6 +1878,7 @@ async def auto_sniper_loop(app):
                     # v2.637: rc=1 is RugCheck's real "clean" score; rc_src says whether the
                     # check actually ran ("api") or the bot used a fallback (timeout, 429, ...)
                     "rc_src": info["safety"].get("source", "unknown"),
+                    "rc_bypass": bool(state.get("rugcheck_bypass")),
                     "rc_norm": info["safety"].get("score_norm"),
                     "b5": pair.get("txns", {}).get("m5", {}).get("buys"),
                     "s5": pair.get("txns", {}).get("m5", {}).get("sells"),
@@ -2286,6 +2294,41 @@ def _watchdog_trades(since_ts: float):
     pool = state["demo_trades"] if state["settings"].get("demo_mode") else state["trades_history"]
     return sorted((t for t in pool if (t.get("closed_at") or 0) >= since_ts),
                   key=lambda t: t.get("closed_at") or 0)
+
+async def _update_rugcheck_bypass(app):
+    """v2.639: switch the RugCheck requirement off while RugCheck is limited, back on after."""
+    s = state["settings"]
+    allowed = s.get("require_rugcheck", True) and s.get("rugcheck_auto_bypass", True)
+    was = bool(state.get("rugcheck_bypass"))
+    if not allowed:
+        new, why = False, ("auto-bypass disabled" if was else None)
+    else:
+        new, why = AL.rugcheck_bypass_decision(state["rugcheck_events"], was,
+                                               time.time() < _rugcheck_rate_limited_until,
+                                               since=state.get("rugcheck_bypass_since", 0.0))
+    if new == was:
+        return
+    now = time.time()
+    state["rugcheck_bypass"] = new
+    dur = (now - state.get("rugcheck_bypass_since", now)) / 60 if was else 0
+    state["rugcheck_bypass_since"] = now
+    state["rugcheck_bypass_log"] = (state.get("rugcheck_bypass_log", []) + [
+        {"at": now, "on": new, "why": why, **({} if new else {"lasted_min": round(dur, 1)})}])[-20:]
+    if new:
+        log.warning(f"RugCheck bypass ON — {why}")
+        await _safe_notify(app, f"🛡️ *RugCheck limited — check turned OFF*\n{why}.\n"
+                                f"The bot will buy without a RugCheck score until it recovers. "
+                                f"Other filters still apply.")
+    else:
+        log.info(f"RugCheck bypass OFF — {why}")
+        await _safe_notify(app, f"🛡️ *RugCheck back — check turned ON*\n{why} "
+                                f"(was off for {dur:.0f} min).")
+
+async def rugcheck_bypass_loop(app):
+    while True:
+        try: await _update_rugcheck_bypass(app)
+        except Exception as e: log_error("rugcheck_bypass_loop", e)
+        await asyncio.sleep(10)
 
 async def watchdog_loop(app):
     # Rules only judge trades closed after the watchdog first started, so the
@@ -3461,6 +3504,7 @@ async def post_init(app):
     asyncio.create_task(auto_sniper_loop(app))
     # Monitoring agent: watchdog alerts always; uploads + suggestions need GITHUB_* vars
     asyncio.create_task(watchdog_loop(app))
+    asyncio.create_task(rugcheck_bypass_loop(app))
     asyncio.create_task(export_loop(app))
     asyncio.create_task(suggestion_loop(app))
     try: await _record_restart(app)
