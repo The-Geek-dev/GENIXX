@@ -194,6 +194,7 @@ state = {
         "min_liquidity": 50000,
         "min_score": 0.5,
         "min_rugcheck": 500,
+        "require_rugcheck": True,   # v2.637: skip tokens when RugCheck could not run
         "min_token_age_sec": 120,
         "max_token_age_sec": 7200,   # 120 min default — reject tokens older than this (0 = disabled)
         "min_vol5m_pct": 10.0,
@@ -902,8 +903,8 @@ async def get_token_data(mint):
         log_error("get_token_data", e); return None
 
 def _rugcheck_fallback(why: str) -> dict:
-    """No real RugCheck result. Score 0 lets the token through (unchanged behaviour),
-    but "source" marks it so trades bought without a real check can be told apart.
+    """No real RugCheck result. With require_rugcheck on (default) the token is skipped;
+    "source" also marks it so any trade bought without a real check can be told apart.
     Note: RugCheck gives clean tokens a raw score of 1, so rc=1 is a real, good score."""
     _filter_stats_bump("rugcheck_fallback", why)
     return {"score": 0, "risks": [], "rugged": False, "score_norm": None, "source": f"fallback:{why}"}
@@ -1664,6 +1665,9 @@ async def evaluate_new_token(pair):
     min_age_sec   = s.get("min_token_age_sec", 120)
     min_vol5m_pct = s.get("min_vol5m_pct", 10.0)
     rc_too_risky  = rc_score > s.get("min_rugcheck", RUGCHECK_SCORE_MIN)
+    # v2.637: never buy on a fallback "safe" result — skip when RugCheck didn't actually run
+    # (timeout / 429 / error). The token is re-evaluated in 3 min; the fallback is cached only 60s.
+    rc_unavailable = s.get("require_rugcheck", True) and safety.get("source") != "api"
     pair_created  = pair.get("pairCreatedAt")
     age_sec       = (time.time()*1000 - pair_created)/1000 if pair_created else 9999
     vol5m_pct              = (vol5m / liq * 100) if liq > 0 else 0
@@ -1728,14 +1732,14 @@ async def evaluate_new_token(pair):
 
     failed = [k for k, bad in (
         ("liquidity", liq < min_liq), ("ml_score", ml_score < min_score), ("rugged", rugged),
-        ("rugcheck", rc_too_risky), ("too_young", age_sec < min_age_sec), ("too_old", age_too_old),
+        ("rugcheck", rc_too_risky), ("rugcheck_unavailable", rc_unavailable), ("too_young", age_sec < min_age_sec), ("too_old", age_too_old),
         ("vol5m_low", vol5m_pct < min_vol5m_pct), ("p5_low", price5m_fails),
         ("p5_chasing", price5m_chasing), ("p1h_dump", price1h_fails), ("p1h_pumped", already_pumped),
         ("exhaustion", exhaustion_fails), ("momentum", momentum_overheated), ("entry_bs", entry_bs_fails),
     ) if bad]
     _filter_stats_record_eval(mint, failed)
     passes = (liq >= min_liq and ml_score >= min_score and not rugged
-              and not rc_too_risky and age_sec >= min_age_sec and vol5m_pct >= min_vol5m_pct
+              and not rc_too_risky and not rc_unavailable and age_sec >= min_age_sec and vol5m_pct >= min_vol5m_pct
               and not price5m_fails and not age_too_old and not price1h_fails
               and not already_pumped and not exhaustion_fails and not momentum_overheated
               and not entry_bs_fails and not price5m_chasing)
@@ -1745,6 +1749,7 @@ async def evaluate_new_token(pair):
         if ml_score < min_score:      reasons.append(f"ml={ml_score:.0%}<{min_score:.0%}")
         if rugged:                    reasons.append("rugged")
         if rc_too_risky:              reasons.append(f"rug={rc_score}")
+        if rc_unavailable:            reasons.append(f"rugcheck unavailable ({safety.get('source')})")
         if age_sec < min_age_sec:     reasons.append(f"age={age_sec:.0f}s<{min_age_sec}s")
         if age_too_old:               reasons.append(f"age={age_sec/60:.0f}min>{max_age_sec//60}min (too old)")
         if vol5m_pct < min_vol5m_pct: reasons.append(f"vol5m={vol5m_pct:.1f}%<{min_vol5m_pct}%")
