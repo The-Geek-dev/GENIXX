@@ -150,6 +150,23 @@ def check_spike_rejects(reject_times, now=None, window=3600, limit=5):
             f"A price source may be returning bad data.")
 
 
+def check_rugcheck_health(events, now=None, window=1800, min_fallbacks=10, max_share=0.3):
+    """
+    events: list of (ts, ok) RugCheck lookups (cache hits excluded).
+    Alert when RugCheck is failing / rate-limited for a meaningful share of lookups.
+    With require_rugcheck on, those tokens are skipped, so the bot effectively stops buying.
+    """
+    now = now or time.time()
+    recent = [(t, ok) for t, ok in events if now - t <= window]
+    fails = sum(1 for _, ok in recent if not ok)
+    if fails < min_fallbacks or not recent: return None
+    share = fails / len(recent)
+    if share < max_share: return None
+    return (f"🛡️ *RugCheck limited*\n{fails} of {len(recent)} RugCheck lookups failed in the last "
+            f"{window//60} min ({share:.0%}). Tokens without a real check are being skipped, "
+            f"so the bot will buy less until RugCheck recovers.")
+
+
 def check_restart_loop(restart_times, now=None, window=900, limit=3):
     now = now or time.time()
     recent = [t for t in restart_times if now - t <= window]
