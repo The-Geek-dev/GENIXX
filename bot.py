@@ -26,7 +26,7 @@ from telegram.error import TelegramError
 import agent_link as AL
 
 load_dotenv()
-BOT_VERSION = "v2.637"
+BOT_VERSION = "v2.638"
 
 # ============================================================
 # LOGGING
@@ -283,6 +283,7 @@ state = {
     "last_buy_ts": 0.0,
     "monitor_heartbeat": 0.0,
     "spike_reject_times": [],
+    "rugcheck_events": [],   # v2.638: (ts, ok) per real RugCheck lookup, last hour
     "sell_fail_total": 0,
     "restart_times": [],
     "watchdog_last_alert": {},   # rule -> ts (dedupe)
@@ -633,7 +634,8 @@ _rugcheck_cache: dict = {}
 # filter (the ones that would have been bought if that one filter were looser).
 def _filter_stats_new():
     return {"since": time.time(), "evaluations": 0, "unique_mints": set(), "passed": 0,
-            "rejects": {}, "sole_rejects": {}, "skipped_after_pass": {}, "rugcheck_fallback": {}}
+            "rejects": {}, "sole_rejects": {}, "skipped_after_pass": {}, "rugcheck_fallback": {},
+            "rugcheck_lookups": {}}
 
 _filter_stats = _filter_stats_new()
 
@@ -664,8 +666,8 @@ def _filter_stats_restore(old: dict):
     cur["since"] = min(cur["since"], old["since"])
     cur["evaluations"] += old["evaluations"]; cur["passed"] += old["passed"]
     cur["unique_mints"] |= old["unique_mints"]
-    for g in ("rejects", "sole_rejects", "skipped_after_pass", "rugcheck_fallback"):
-        for k, v in old[g].items(): cur[g][k] = cur[g].get(k, 0) + v
+    for g in ("rejects", "sole_rejects", "skipped_after_pass", "rugcheck_fallback", "rugcheck_lookups"):
+        for k, v in old.get(g, {}).items(): cur[g][k] = cur[g].get(k, 0) + v
 
 def _filter_stats_export(fs: dict, now: float) -> dict:
     srt = lambda d: dict(sorted(d.items(), key=lambda kv: -kv[1]))
@@ -673,7 +675,9 @@ def _filter_stats_export(fs: dict, now: float) -> dict:
             "unique_mints": len(fs["unique_mints"]), "passed": fs["passed"],
             "rejects": srt(fs["rejects"]), "sole_rejects": srt(fs["sole_rejects"]),
             "skipped_after_pass": srt(fs["skipped_after_pass"]),
-            "rugcheck_fallback": srt(fs["rugcheck_fallback"])}
+            "rugcheck_fallback": srt(fs["rugcheck_fallback"]),
+            "rugcheck_lookups": srt(fs["rugcheck_lookups"]),
+            "rugcheck_rate_limited_now": time.time() < _rugcheck_rate_limited_until}
 _RUGCHECK_CACHE_TTL   = 1800   # 30 min — was 5 min, extended to survive rate limit bursts
 _RUGCHECK_FALLBACK_TTL = 60    # v2.637: a fallback (no real check) is only cached 60s, then retried
 _rugcheck_rate_limited_until = 0.0   # circuit breaker: back off entire RugCheck API when 429d
@@ -902,11 +906,18 @@ async def get_token_data(mint):
     except Exception as e:
         log_error("get_token_data", e); return None
 
+def _rugcheck_event(ok: bool):
+    now = time.time()
+    ev = [e for e in state["rugcheck_events"] if now - e[0] < 3600]
+    ev.append((now, ok)); state["rugcheck_events"] = ev
+
 def _rugcheck_fallback(why: str) -> dict:
     """No real RugCheck result. With require_rugcheck on (default) the token is skipped;
     "source" also marks it so any trade bought without a real check can be told apart.
     Note: RugCheck gives clean tokens a raw score of 1, so rc=1 is a real, good score."""
     _filter_stats_bump("rugcheck_fallback", why)
+    _filter_stats_bump("rugcheck_lookups", "fallback")
+    if why != "circuit_open": _rugcheck_event(False)   # circuit-open is a consequence, not a new failure
     return {"score": 0, "risks": [], "rugged": False, "score_norm": None, "source": f"fallback:{why}"}
 
 async def check_token_safety(mint):
@@ -954,6 +965,7 @@ async def check_token_safety(mint):
                         d = await r.json()
                         result = {"score": d.get("score",0), "risks": d.get("risks",[]), "rugged": d.get("rugged",False),
                                   "score_norm": d.get("score_normalised"), "source": "api"}
+                        _filter_stats_bump("rugcheck_lookups", "ok"); _rugcheck_event(True)
                         _rugcheck_cache[mint] = (now, result)
                         # Small delay after successful call to avoid burst requests
                         await asyncio.sleep(0.2)
@@ -2255,7 +2267,8 @@ async def monitor_positions(app):
 # MONITORING AGENT — watchdog alerts, GitHub uploads, suggestions
 # ============================================================
 _WATCHDOG_COOLDOWN = {"stalled": 600, "stops": 6*3600, "winrate": 6*3600, "streak": 3*3600,
-                      "idle": 3*3600, "spikes": 3600, "restarts": 3600, "export": 6*3600}
+                      "idle": 3*3600, "spikes": 3600, "restarts": 3600, "export": 6*3600,
+                      "rugcheck": 2*3600}
 
 async def _watchdog_alert(app, rule, text) -> bool:
     now  = time.time()
@@ -2295,6 +2308,7 @@ async def watchdog_loop(app):
                 ("streak",  AL.check_losing_streak(trades)),
                 ("idle",    AL.check_no_trades(state["last_buy_ts"], active)),
                 ("spikes",  AL.check_spike_rejects(state["spike_reject_times"])),
+                ("rugcheck", AL.check_rugcheck_health(state["rugcheck_events"])),
             ):
                 if text: await _watchdog_alert(app, rule, text)
         except Exception as e:
