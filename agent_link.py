@@ -167,6 +167,35 @@ def check_rugcheck_health(events, now=None, window=1800, min_fallbacks=10, max_s
             f"so the bot will buy less until RugCheck recovers.")
 
 
+def rugcheck_bypass_decision(events, active: bool, circuit_open: bool, now=None, since: float = 0.0):
+    """
+    Decide whether the RugCheck requirement should be bypassed (temporarily off).
+    Turn ON when RugCheck is limited: circuit open (429), or >=10 failed lookups that are
+    >=30% of lookups in the last 30 min (same test as the alert).
+    Turn OFF (requirement back on) only when it has clearly recovered: circuit closed and,
+    in the last 10 min, >=5 lookups with <10% failed. The gap between the two avoids flapping.
+    `since` = time of the last switch; only lookups after it count, so failures from before a
+    recovery can't switch the bypass straight back on.
+    Returns (new_active, reason_or_None) — reason is set only when the state changes.
+    """
+    now = now or time.time()
+    if not active:
+        if circuit_open:
+            return True, "RugCheck is rate-limiting the bot (HTTP 429)"
+        recent = [(t, ok) for t, ok in events if now - t <= 1800 and t > since]
+        fails = sum(1 for _, ok in recent if not ok)
+        if recent and fails >= 10 and fails / len(recent) >= 0.3:
+            return True, f"{fails} of {len(recent)} RugCheck lookups failed in the last 30 min"
+        return False, None
+    if circuit_open:
+        return True, None
+    recent = [(t, ok) for t, ok in events if now - t <= 600 and t > since]
+    fails = sum(1 for _, ok in recent if not ok)
+    if len(recent) >= 5 and fails / len(recent) < 0.10:
+        return False, f"{len(recent) - fails} of {len(recent)} RugCheck lookups OK in the last 10 min"
+    return True, None
+
+
 def check_restart_loop(restart_times, now=None, window=900, limit=3):
     now = now or time.time()
     recent = [t for t in restart_times if now - t <= window]
