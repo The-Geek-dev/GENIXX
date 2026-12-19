@@ -26,7 +26,7 @@ from telegram.error import TelegramError
 import agent_link as AL
 
 load_dotenv()
-BOT_VERSION = "v2.639"
+BOT_VERSION = "v2.640"
 
 # ============================================================
 # LOGGING
@@ -250,6 +250,18 @@ state = {
         # Set pre_tp_trail_pct to 0 to disable.
         "pre_tp_trail_pct":      3.0,   # % drop from peak that triggers exit
         "pre_tp_trail_act_mult": 1.1,   # multiplier at which this trail activates
+        # ── Rug guards (v2.640) ───────────────────────────────────────────
+        # After a trade closes below rug_symbol_mult, refuse any token with the same
+        # symbol for rug_symbol_cooldown_h hours (serial ruggers relaunch the same name
+        # under new mints — 3× "WAVE" on Dec 19, 2026). 0 = off.
+        "rug_symbol_mult":        0.5,
+        "rug_symbol_cooldown_h":  24.0,
+        # Reject tokens whose RugCheck risks include "Low amount of LP Providers".
+        "reject_low_lp_providers": True,
+        # ── Faster stops (v2.640) ─────────────────────────────────────────
+        # Fire the stop this much ABOVE the stop setting so the fill lands near it
+        # (fills averaged ~0.87x on a 0.9x stop). 0 = fire exactly at the stop.
+        "stop_trigger_buffer":    0.02,
         # ── Multi-signal exit (NEW) ───────────────────────────────────────
         # How many of the 3 dump signals must fire together to force an exit.
         # 1 = any single signal exits  (aggressive)
@@ -625,6 +637,21 @@ _PRICE_CACHE_TTL      = 12.0   # default TTL for discovery / dashboard lookups
 _PRICE_CACHE_FAIL_TTL = 5.0    # wait longer before retrying a failed mint
 # Open positions must NOT run on 12s-old prices: the Nov 2026 export showed stop-loss
 # exits averaging 0.77x against a 0.9x stop because the stop was evaluated on stale data.
+_rug_symbols: dict = {}      # SYMBOL (upper) -> unix ts it rugged (v2.640)
+_live_td_tasks: dict = {}    # mint -> asyncio.Task for the live DexScreener read (v2.640)
+
+def _rug_symbol_blocked(symbol: str) -> bool:
+    h = state["settings"].get("rug_symbol_cooldown_h", 24.0) or 0
+    ts = _rug_symbols.get((symbol or "").strip().upper())
+    return bool(h and ts and time.time() - ts < h * 3600)
+
+def _has_low_lp_providers(safety: dict) -> bool:
+    for r in (safety or {}).get("risks", []) or []:
+        name = r.get("name", "") if isinstance(r, dict) else str(r)
+        if "low amount of lp providers" in name.lower():
+            return True
+    return False
+
 _POS_PRICE_MAX_AGE    = 2.0    # max cache age (s) accepted when pricing an OPEN position
 _POS_BATCH_MIN_INTERVAL = 1.0  # min seconds between batch Jupiter calls (keeps us under rate limits
                                # so the circuit breaker doesn't open and force us onto stale fallbacks)
@@ -1545,6 +1572,10 @@ async def _close_position(app, mint, pos, price, reason, is_demo=False):
         "reason": reason, "is_demo": is_demo, "tx_sig": tx_sig, "features": pos.get("features",[]),
         "meta": meta})
     await db_delete_position(mint)
+    if mult < state["settings"].get("rug_symbol_mult", 0.5):
+        _rug_symbols[(pos.get("symbol") or "").strip().upper()] = time.time()
+        log.warning(f"rug guard: blocking symbol {pos.get('symbol')} for "
+                    f"{state['settings'].get('rug_symbol_cooldown_h', 24.0)}h (closed at {mult:.3f}x)")
     if is_demo:
         state["demo_total_pnl"] += net_pnl
         state["demo_trades"].append({"symbol": pos["symbol"], "mult": mult, "net_pnl": net_pnl,
@@ -1749,7 +1780,12 @@ async def evaluate_new_token(pair):
     entry_bs_ratio     = b5m_txns / (s5m_txns + 1)
     entry_bs_fails     = (min_entry_bs_ratio > 0 and s5m_txns > 0 and entry_bs_ratio < min_entry_bs_ratio)
 
+    # ── Rug guards (v2.640) ──────────────────────────────────────────────────
+    symbol_rugged_recently = _rug_symbol_blocked(symbol)
+    low_lp_providers       = s.get("reject_low_lp_providers", True) and _has_low_lp_providers(safety)
+
     failed = [k for k, bad in (
+        ("symbol_rugged", symbol_rugged_recently), ("low_lp_providers", low_lp_providers),
         ("liquidity", liq < min_liq), ("ml_score", ml_score < min_score), ("rugged", rugged),
         ("rugcheck", rc_too_risky), ("rugcheck_unavailable", rc_unavailable), ("too_young", age_sec < min_age_sec), ("too_old", age_too_old),
         ("vol5m_low", vol5m_pct < min_vol5m_pct), ("p5_low", price5m_fails),
@@ -1761,9 +1797,12 @@ async def evaluate_new_token(pair):
               and not rc_too_risky and not rc_unavailable and age_sec >= min_age_sec and vol5m_pct >= min_vol5m_pct
               and not price5m_fails and not age_too_old and not price1h_fails
               and not already_pumped and not exhaustion_fails and not momentum_overheated
-              and not entry_bs_fails and not price5m_chasing)
+              and not entry_bs_fails and not price5m_chasing
+              and not symbol_rugged_recently and not low_lp_providers)
     if not passes:
         reasons = []
+        if symbol_rugged_recently:    reasons.append(f"symbol {symbol} rugged <{s.get('rug_symbol_cooldown_h', 24.0):.0f}h ago")
+        if low_lp_providers:          reasons.append("RugCheck: Low amount of LP Providers")
         if liq < min_liq:             reasons.append(f"liq=${liq:,.0f}<${min_liq:,.0f}")
         if ml_score < min_score:      reasons.append(f"ml={ml_score:.0%}<{min_score:.0%}")
         if rugged:                    reasons.append("rugged")
@@ -2093,6 +2132,23 @@ async def monitor_positions(app):
                     post_tp_trail = early_trail if early_trail else _tiered_trail(peak_mult)
                     trailing_trigger = pos["peak_price"] * (1 - post_tp_trail)
 
+                    # ── Hard stop FIRST (v2.640) ─────────────────────────────
+                    # Checked before profit-takes and the DexScreener read so nothing
+                    # awaits between a fresh price and the stop. Fires stop_trigger_buffer
+                    # above the stop so the fill lands near the stop setting.
+                    sl_trigger = sl + max(0.0, float(s.get("stop_trigger_buffer", 0.0) or 0.0))
+                    if mult <= sl_trigger or (pos.get("breakeven_active") and price <= entry):
+                        age_txt = f", price {p_age:.1f}s old" if p_age != float("inf") else ""
+                        if mult <= sl_trigger:
+                            reason = f"🔴 Stop Loss at {mult:.2f}x (stop {sl}x, trigger {sl_trigger:.2f}x{age_txt})"
+                        else:
+                            reason = f"🔒 Breakeven Stop at {mult:.2f}x"
+                        price_history.pop(mint, None)
+                        vol5m_history.pop(mint, None)
+                        _live_td_tasks.pop(mint, None)
+                        await _close_position(app, mint, pos, price, reason, is_demo)
+                        continue
+
                     # ── Breakeven stop ───────────────────────────────────────
                     be_mult = s.get("breakeven_mult", 2.0)
                     if mult >= be_mult and not pos.get("breakeven_active"):
@@ -2119,11 +2175,17 @@ async def monitor_positions(app):
                     # ── Live 5m volume tracking ──────────────────────────────
                     b5m_live = 0.0; s5m_live = 0.0; vol5m_live = 0.0
                     now_ts = time.time()
-                    if now_ts - pos.get("_last_td_fetch", 0) >= 5.2:
-                        td = await get_token_data(mint)
+                    # v2.640: the DexScreener read runs as a background task so it never
+                    # delays this tick (it used to be awaited before the stop check).
+                    td = None
+                    task = _live_td_tasks.get(mint)
+                    if task is not None and task.done():
+                        _live_td_tasks.pop(mint, None)
+                        try: td = task.result()
+                        except Exception: td = None
                         if td: pos["_last_td_fetch"] = now_ts
-                    else:
-                        td = None
+                    elif task is None and now_ts - pos.get("_last_td_fetch", 0) >= 5.2:
+                        _live_td_tasks[mint] = asyncio.create_task(get_token_data(mint))
                     if td:
                         vol5m_live = float(td.get("volume",{}).get("m5",0) or 0)
                         b5m_live   = float(td.get("txns",{}).get("m5",{}).get("buys",0) or 0)
@@ -2155,16 +2217,18 @@ async def monitor_positions(app):
                     # from its peak. Runs BEFORE TP so it can catch a 1.3x→1.0x
                     # reversal without waiting for slow multi-signal votes.
                     # Disabled once TP is hit (post-TP uses tiered trail instead).
+                    # v2.640: the trigger test is part of the elif condition. Before,
+                    # this branch matched on mult >= act alone, so above ~1.2x the TP,
+                    # house-money and multi-signal branches below never ran (0 TP exits
+                    # since March 2026). Also stands aside once mult >= TP so TP registers.
                     elif (not pos.get("tp_hit")
                             and s.get("pre_tp_trail_pct", 3.0) > 0
-                            and mult >= s.get("pre_tp_trail_act_mult", 1.1)):
-                        pre_tp_pct     = s["pre_tp_trail_pct"] / 100.0
-                        pre_tp_trigger = pos["peak_price"] * (1.0 - pre_tp_pct)
-                        if price <= pre_tp_trigger:
-                            reason = (
-                                f"⚡ Pre-TP Trail Exit at {mult:.2f}x "
-                                f"(dropped {pre_tp_pct:.0%} from {peak_mult:.2f}x peak)"
-                            )
+                            and s.get("pre_tp_trail_act_mult", 1.1) <= mult < tp
+                            and price <= pos["peak_price"] * (1.0 - s["pre_tp_trail_pct"] / 100.0)):
+                        reason = (
+                            f"⚡ Pre-TP Trail Exit at {mult:.2f}x "
+                            f"(dropped {s['pre_tp_trail_pct'] / 100.0:.1%} from {peak_mult:.2f}x peak)"
+                        )
 
                     # ── TP hit for first time — register BEFORE multi-signal ──
                     # Must come first in the elif chain so tp_hit is set on the
