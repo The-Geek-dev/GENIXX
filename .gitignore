@@ -1,5 +1,7 @@
-
+# Environment / secrets
 .env
+.env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -11,6 +13,11 @@ __pycache__/
 dist/
 build/
 .eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # ML model files (Railway will retrain from DB)
 bot_model.pkl
@@ -19,13 +26,28 @@ bot_scaler.pkl
 # Logs (Railway has its own log viewer)
 *.log
 *.log.*
+logs/
 
 # Virtual environment
 venv/
 .venv/
 env/
 
+# Node (if tooling is ever added)
+node_modules/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
 # IDE
 .vscode/
 .idea/
 *.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
