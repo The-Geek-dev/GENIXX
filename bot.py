@@ -257,7 +257,7 @@ state = {
         "rug_symbol_mult":        0.5,
         "rug_symbol_cooldown_h":  24.0,
         # Reject tokens whose RugCheck risks include "Low amount of LP Providers".
-        "reject_low_lp_providers": True,
+        "reject_low_lp_providers": False,  # off by default: on Dec 27 data it would have skipped more winners than losers
         # ── Faster stops (v2.640) ─────────────────────────────────────────
         # Fire the stop this much ABOVE the stop setting so the fill lands near it
         # (fills averaged ~0.87x on a 0.9x stop). 0 = fire exactly at the stop.
@@ -1782,7 +1782,7 @@ async def evaluate_new_token(pair):
 
     # ── Rug guards (v2.640) ──────────────────────────────────────────────────
     symbol_rugged_recently = _rug_symbol_blocked(symbol)
-    low_lp_providers       = s.get("reject_low_lp_providers", True) and _has_low_lp_providers(safety)
+    low_lp_providers       = s.get("reject_low_lp_providers", False) and _has_low_lp_providers(safety)
 
     failed = [k for k, bad in (
         ("symbol_rugged", symbol_rugged_recently), ("low_lp_providers", low_lp_providers),
